@@ -1,0 +1,103 @@
+name: CI
+run-name: Test pqc-release · ${{ github.head_ref || github.ref_name }}
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node.js ${{ matrix.node }}
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Install and test the packed npm archive
+        if: matrix.node == 24
+        run: npm run test:pack
+      - name: Check the browser verifier in Chromium
+        if: matrix.node == 24
+        run: |
+          ./node_modules/.bin/playwright install --with-deps chromium
+          npm run test:browser
+
+  action:
+    name: Sign and verify with disposable keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Create disposable signing credentials and a checksum manifest
+        id: fixture
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          passphrase=$(openssl rand -hex 32)
+          echo "::add-mask::$passphrase"
+          echo "passphrase=$passphrase" >> "$GITHUB_OUTPUT"
+          PQC_RELEASE_PASSPHRASE="$passphrase" node dist/cli.js keygen \
+            --private-key "$RUNNER_TEMP/private.key" --public-key "$RUNNER_TEMP/public.key"
+          mkdir -p "sample release"
+          cd "sample release"
+          printf 'example' > app.tar
+          printf 'evidence' > sbom.json
+          sha256sum app.tar sbom.json > SHA256SUMS
+
+      - name: Sign the checksum manifest
+        uses: ./
+        with:
+          operation: sign
+          file: sample release/SHA256SUMS
+          key: ${{ runner.temp }}/private.key
+          public-key: ${{ runner.temp }}/public.key
+          passphrase: ${{ steps.fixture.outputs.passphrase }}
+
+      - name: Verify the signature and both files
+        uses: ./
+        with:
+          file: sample release/SHA256SUMS
+          key: ${{ runner.temp }}/public.key
+          artifacts: |
+            sample release/app.tar
+            sample release/sbom.json
+
+      - name: Change the second file
+        run: printf 'changed' > "sample release/sbom.json"
+
+      - name: Verify the altered download through the composite action
+        id: altered
+        continue-on-error: true
+        uses: ./
+        with:
+          file: sample release/SHA256SUMS
+          key: ${{ runner.temp }}/public.key
+          artifacts: |
+            sample release/app.tar
+            sample release/sbom.json
+
+      - name: Require a verification rejection, including the CLI status
+        if: steps.altered.outcome != 'failure' || steps.altered.outputs.exit-code != '1'
+        run: exit 1

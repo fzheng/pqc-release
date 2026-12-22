@@ -1,0 +1,116 @@
+name: PQC Release
+description: Sign or verify a release file with ML-DSA-65 and check selected artifacts against a signed checksum manifest.
+inputs:
+  operation:
+    description: 'verify (default) or sign'
+    required: false
+    default: verify
+  file:
+    description: Path to the file to sign or verify, including a SHA256SUMS manifest.
+    required: true
+  key:
+    description: Path to the trusted public key for verification or encrypted private key for signing.
+    required: true
+  public-key:
+    description: Optional trusted public key path to check before signing.
+    required: false
+  signature:
+    description: Detached signature path to read or create. Defaults to the file path followed by .sig.
+    required: false
+  artifacts:
+    description: Optional local files to verify against the signed manifest, one path per line.
+    required: false
+  passphrase:
+    description: Private key passphrase for signing. Supply through a GitHub Actions secret.
+    required: false
+
+outputs:
+  exit-code:
+    description: CLI status when invoked. 0 means success, 1 means verification rejection, 2 means an operational error.
+    value: ${{ steps.invoke.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - name: Build the CLI from the action's own sources and lockfile
+      id: build
+      shell: bash
+      run: |
+        set -eu
+        work=$(mktemp -d "$RUNNER_TEMP/pqc-release.XXXXXXXX")
+        cd "$GITHUB_ACTION_PATH"
+        cp -R package.json package-lock.json tsconfig.json src "$work/"
+        cd "$work"
+        npm ci --ignore-scripts --include=dev --no-audit --no-fund
+        npm run build --ignore-scripts
+        echo "cli=$work/dist/cli.js" >> "$GITHUB_OUTPUT"
+
+    - name: Run PQC Release
+      id: invoke
+      shell: bash
+      env:
+        CLI: ${{ steps.build.outputs.cli }}
+        OPERATION: ${{ inputs.operation }}
+        FILE: ${{ inputs.file }}
+        KEY: ${{ inputs.key }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        SIGNATURE: ${{ inputs.signature }}
+        ARTIFACTS: ${{ inputs.artifacts }}
+        PQC_RELEASE_PASSPHRASE: ${{ inputs.operation == 'sign' && inputs.passphrase || '' }}
+      run: |
+        set -eu
+        if [[ "$OPERATION" != sign && "$OPERATION" != verify ]]; then
+          echo 'Expected operation sign or verify.' >&2
+          exit 2
+        fi
+        if [[ -z "$FILE" || -z "$KEY" ]]; then
+          echo 'Both file and key paths are required.' >&2
+          exit 2
+        fi
+        # Prefix relative paths so a file name cannot be parsed as a CLI flag.
+        args=("$OPERATION")
+        append_path() {
+          if [[ "$1" == /* ]]; then args+=("$1"); else args+=("./$1"); fi
+        }
+        append_path "$FILE"
+        args+=(--key)
+        append_path "$KEY"
+        if [[ -n "$PUBLIC_KEY" ]]; then
+          if [[ "$OPERATION" != sign ]]; then
+            echo 'public-key is a signing option. Use key for verification.' >&2
+            exit 2
+          fi
+          args+=(--public-key)
+          append_path "$PUBLIC_KEY"
+        fi
+        if [[ -n "$SIGNATURE" ]]; then
+          if [[ "$OPERATION" == sign ]]; then args+=(--out); else args+=(--signature); fi
+          append_path "$SIGNATURE"
+        fi
+        if [[ -n "$ARTIFACTS" ]]; then
+          if [[ "$OPERATION" != verify ]]; then
+            echo 'artifacts is available only for verification.' >&2
+            exit 2
+          fi
+          count=0
+          while IFS= read -r artifact; do
+            artifact=${artifact%$'\r'}
+            [[ -n "$artifact" ]] || continue
+            args+=(--artifact)
+            append_path "$artifact"
+            count=$((count + 1))
+          done <<< "$ARTIFACTS"
+          if [[ "$count" == 0 ]]; then
+            echo 'Expected at least one artifact path.' >&2
+            exit 2
+          fi
+        fi
+        status=0
+        node "$CLI" "${args[@]}" || status=$?
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        exit "$status"

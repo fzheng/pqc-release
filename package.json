@@ -1,0 +1,85 @@
+{
+  "name": "pqc-release",
+  "version": "0.1.0",
+  "description": "Post-quantum signing and verification for release files and SHA256SUMS manifests with ML-DSA-65. CLI and TypeScript APIs for Node.js, plus browser verification.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Feng Zheng",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fzheng/pqc-release.git"
+  },
+  "homepage": "https://github.com/fzheng/pqc-release#readme",
+  "bugs": {
+    "url": "https://github.com/fzheng/pqc-release/issues"
+  },
+  "keywords": [
+    "post-quantum",
+    "ml-dsa",
+    "fips-204",
+    "release-signing",
+    "sha256sums",
+    "signature",
+    "verification",
+    "cli",
+    "typescript",
+    "github-actions",
+    "fips-crypto"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "pqc-release": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./verify": {
+      "types": "./dist/verify.d.ts",
+      "import": "./dist/verify.js",
+      "default": "./dist/verify.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/cli.js",
+    "dist/files.js",
+    "dist/files.d.ts",
+    "dist/format.js",
+    "dist/format.d.ts",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/keys.js",
+    "dist/keys.d.ts",
+    "dist/verify.js",
+    "dist/verify.d.ts",
+    "docs/api.md",
+    "docs/format.md",
+    "docs/github-actions.md",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
+    "test:browser": "npm run build && node test/browser.mjs",
+    "test:pack": "npm run build && node test/pack.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "fips-crypto": "2.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3"
+  }
+}
