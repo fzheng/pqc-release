@@ -6,6 +6,7 @@ on:
     branches: [main, dev]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -29,6 +30,9 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - run: npm test
+      - name: Test npm publishing and verification safeguards
+        if: matrix.node == 24
+        run: python3 -B -m unittest discover -s test -p '*_test.py'
       - name: Install and test the packed npm archive
         if: matrix.node == 24
         run: npm run test:pack

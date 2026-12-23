@@ -20,14 +20,18 @@ try {
   assert.deepEqual(JSON.parse(readFileSync('package.json')).files.sort(), expected.sort());
   assert.deepEqual(pack.files.map(file => file.path).sort(), [...expected, 'package.json'].sort());
   assert.ok(pack.files.find(file => file.path === 'dist/cli.js').mode & 0o100);
+  const archive = readFileSync(join(cwd, pack.filename));
 
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
   execFileSync('npm', ['install', '--ignore-scripts', '--no-fund', '--no-audit', '--prefer-offline',
     './' + pack.filename], { cwd, stdio: 'inherit' });
   const installed = JSON.parse(readFileSync(join(cwd, 'node_modules/pqc-release/package.json')));
   const dependency = JSON.parse(readFileSync(join(cwd, 'node_modules/fips-crypto/package.json')));
-  assert.deepEqual(installed.dependencies, { 'fips-crypto': '2.2.1' });
-  assert.equal(dependency.version, '2.2.1');
+  const locked = JSON.parse(readFileSync('package-lock.json')).packages['node_modules/fips-crypto'];
+  assert.deepEqual(installed.dependencies, { 'fips-crypto': locked.version });
+  assert.equal(dependency.version, locked.version);
+  const consumerLock = JSON.parse(readFileSync(join(cwd, 'package-lock.json'))).packages;
+  assert.equal(consumerLock['node_modules/fips-crypto'].integrity, locked.integrity);
 
   writeFileSync(join(cwd, 'consumer.mts'), `
     import assert from 'node:assert/strict';
@@ -55,6 +59,11 @@ try {
   const cli = join(cwd, 'node_modules/.bin/pqc-release');
   assert.equal(execFileSync(cli, ['--version'], { cwd, encoding: 'utf8' }).trim(), pack.version);
   execFileSync(cli, ['verify', 'download.bin', '--key', 'public.key'], { cwd, stdio: 'inherit' });
+  // Release automation uploads the very same bytes exercised by this installation.
+  if (process.env.PQC_RELEASE_DIR) {
+    assert.equal(pack.filename, 'pqc-release-' + installed.version + '.tgz');
+    writeFileSync(join(process.env.PQC_RELEASE_DIR, pack.filename), archive, { flag: 'wx' });
+  }
   console.log('Packed module passed TypeScript, JavaScript and installed CLI checks.');
 } finally {
   rmSync(cwd, { recursive: true, force: true });

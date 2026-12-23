@@ -1,0 +1,187 @@
+name: Publish
+run-name: Publish pqc-release · ${{ github.ref_name }}
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pqc-release-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Check release identity and test the exact archive
+    if: github.repository == 'fzheng/pqc-release' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      channel: ${{ steps.pack.outputs.channel }}
+      publish: ${{ steps.pack.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &check-ref
+        name: Require the release tag and main to point to the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - run: python3 -B -m scripts.prepare_release "$GITHUB_REF_NAME"
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=moderate
+      - run: npm audit signatures
+      - name: Test an installed copy and prepare checksums
+        id: pack
+        run: |
+          export PQC_RELEASE_DIR="$RUNNER_TEMP/release"
+          mkdir "$PQC_RELEASE_DIR"
+          npm run test:pack
+          python3 -B -m scripts.prepare_release "$GITHUB_REF_NAME" "$PQC_RELEASE_DIR" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  tests:
+    name: Full release checks
+    needs: build
+    uses: ./.github/workflows/ci.yml
+
+  attest:
+    name: Attest the tested npm archive
+    needs: [build, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-release
+      # Privileged jobs never check out source or execute code from the release.
+      - &check-archive
+        name: Verify the archive and exact file set against the build output
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          digest = os.environ["DIGEST"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?", tag):
+              raise SystemExit("Invalid release tag")
+          archive = f"pqc-release-{tag[1:]}.tgz"
+          if set(os.listdir()) != {archive, "SHA256SUMS"}:
+              raise SystemExit("Unexpected release files")
+          def read(name):
+              p = pathlib.Path(name)
+              if p.is_symlink() or not p.is_file() or p.stat().st_size > 16 * 1024 * 1024:
+                  raise SystemExit("Invalid release file")
+              return p.read_bytes()
+          if hashlib.sha256(read(archive)).hexdigest() != digest:
+              raise SystemExit("Unexpected package digest")
+          if read("SHA256SUMS") != f"{digest}  {archive}\n".encode():
+              raise SystemExit("Unexpected checksum file")
+          PY
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-checksums: SHA256SUMS
+          create-storage-record: false
+
+  publish:
+    name: Publish with npm trusted publishing and provenance
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *node
+      - *download
+      - *check-archive
+      - *check-ref
+      - name: Publish the verified archive with GitHub OIDC
+        if: needs.build.outputs.publish == 'true'
+        env:
+          CHANNEL: ${{ needs.build.outputs.channel }}
+        run: |
+          [[ "$CHANNEL" == latest || "$CHANNEL" == next ]]
+          npm publish "./pqc-release-${GITHUB_REF_NAME#v}.tgz" --ignore-scripts --provenance \
+            --access public --tag "$CHANNEL" --registry=https://registry.npmjs.org/
+      - name: Continue verification of an identical published version
+        if: needs.build.outputs.publish == 'false'
+        run: echo "The registry already has the same archive. Skipping npm publish."
+
+  verify:
+    name: Verify public npm distribution
+    needs: publish
+    permissions:
+      contents: read
+      attestations: read
+    uses: ./.github/workflows/verify-npm.yml
+    with:
+      tag: ${{ github.ref_name }}
+
+  release:
+    name: Publish GitHub release and verify downloads
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - *download
+      - *check-archive
+      - name: Create release notes and attach the verified npm archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version=${tag#v}
+          archive="pqc-release-$version.tgz"
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != false ]]; then
+              echo "::error::An existing draft requires review."
+              exit 1
+            fi
+            echo "Release already exists. Verifying its downloads."
+          else
+            base="$GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA"
+            notes="$RUNNER_TEMP/notes.md"
+            {
+              printf "Install [pqc-release@%s](https://www.npmjs.com/package/pqc-release/v/%s) with \`npm install --save-exact pqc-release@%s\`.\n\n" "$version" "$version" "$version"
+              printf '[CLI and API](%s/docs/api.md) · [GitHub Actions](%s/docs/github-actions.md) · [Security](%s/SECURITY.md)\n\n' "$base" "$base" "$base"
+              printf "Pin the action to \`%s@%s\`. The SHA-256 digest of the npm archive is \`%s\`.\n\n" "$GH_REPO" "$GITHUB_SHA" "$DIGEST"
+            } > "$notes"
+            flags=()
+            if [[ "$version" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+            gh release create "$tag" --verify-tag --title "pqc-release $version" \
+              --notes-file "$notes" --generate-notes "${flags[@]}" "$archive" SHA256SUMS
+          fi
+          target=$(mktemp -d)
+          gh release download "$tag" --dir "$target" --pattern "$archive" --pattern SHA256SUMS
+          cmp SHA256SUMS "$target/SHA256SUMS"
+          cmp "$archive" "$target/$archive"

@@ -1,0 +1,98 @@
+name: Verify npm package and README
+run-name: Verify pqc-release · ${{ inputs.tag }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published version or tag, for example v0.1.0
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  verify:
+    name: Check published package, installation, README and provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Read package metadata from the exact release commit
+        id: source
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="v${INPUT_TAG#v}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          git check-ref-format "refs/tags/$tag"
+          commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/$tag" && "$commit" == "$GITHUB_SHA" ]]
+          fi
+          mkdir "$RUNNER_TEMP/release"
+          for file in package.json package-lock.json README.md; do
+            git show "$commit:$file" > "$RUNNER_TEMP/release/$file"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Fetch the tested archive from this run
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-release
+          path: ${{ runner.temp }}/release/
+      - name: Fetch the existing GitHub release for manual verification
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
+            --pattern "pqc-release-${TAG#v}.tgz" --pattern SHA256SUMS
+      - name: Authenticate the archive against the release workflow and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.source.outputs.tag }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          archive="$RUNNER_TEMP/release/pqc-release-${TAG#v}.tgz"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$TAG" == v0.1.0 ]]; then
+            # The verifier separately pins both the original local build and its commit.
+            echo "Checking the historical 0.1.0 archive against its pinned digest."
+          else
+            for delay in 0 10 30; do
+              sleep "$delay"
+              if gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish.yml" \
+                --source-ref "refs/tags/$TAG" --source-digest "$COMMIT"; then
+                exit 0
+              fi
+            done
+            exit 1
+          fi
+      - name: Wait for npm and verify a fresh public installation
+        shell: bash
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--allow-older); fi
+          python3 -B scripts/verify_npm.py "$TAG" "$COMMIT" "$RUNNER_TEMP/release" "${args[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
